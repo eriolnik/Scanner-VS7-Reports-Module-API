@@ -19,7 +19,20 @@ from collections import Counter, defaultdict
 from email.parser import BytesParser
 from email.policy import default as email_policy_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Tuple, Iterable, Set
+from typing import Any, Dict, List, Tuple, Iterable, Set
+
+from scanner_api import (
+    ScannerApiAuthError,
+    ScannerApiConnectionError,
+    ScannerApiConnectionSettings,
+    ScannerApiError,
+    create_api_client,
+)
+from scanner_api_models import ProjectInfo, TaskInfo, TaskLaunchInfo
+from scanner_api_normalizers import (
+    current_snapshots_to_report_rows,
+    diff_snapshots_to_report_rows,
+)
 
 
 VULN_MARKER_COLUMNS = {"VulnerabilityCount", "Severity", "Name"}
@@ -996,6 +1009,182 @@ def generate_diff_report_from_paths(
     return html_body, stats
 
 
+def make_empty_api_state() -> Dict[str, Any]:
+    return {
+        "settings": None,
+        "current_project": None,
+        "projects": [],
+        "tasks": [],
+        "launches_by_task": {},
+    }
+
+
+def _form_value(fields: Dict[str, List[str]], name: str, default: str = "") -> str:
+    values = fields.get(name) or []
+    if not values:
+        return default
+    return values[0]
+
+
+def _form_bool(fields: Dict[str, List[str]], name: str, default: bool = False) -> bool:
+    values = fields.get(name)
+    if values is None:
+        return default
+    value = (values[0] if values else "").strip().lower()
+    return value in {"1", "true", "on", "yes"}
+
+
+def _form_int(fields: Dict[str, List[str]], name: str, default: int) -> int:
+    try:
+        value = int((_form_value(fields, name, str(default)) or str(default)).strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def build_api_settings_from_fields(fields: Dict[str, List[str]]) -> ScannerApiConnectionSettings:
+    return ScannerApiConnectionSettings(
+        base_url=_form_value(fields, "base_url").strip(),
+        auth_mode=_form_value(fields, "auth_mode", "basic").strip().lower(),
+        username=_form_value(fields, "username").strip(),
+        password=_form_value(fields, "password"),
+        token=_form_value(fields, "token").strip(),
+        verify_tls=_form_bool(fields, "verify_tls", default=False),
+        timeout=_form_int(fields, "timeout", 30),
+    )
+
+
+def api_state_from_settings(settings: ScannerApiConnectionSettings) -> Dict[str, Any]:
+    client = create_api_client(settings)
+    settings.base_url = client.base_url
+    current_project = client.get_current_project()
+    projects = client.list_projects(limit=200)
+    tasks = client.list_tasks(limit=100)
+    launches_by_task: Dict[str, List[TaskLaunchInfo]] = {}
+    for task in tasks[:25]:
+        if task.task_id:
+            try:
+                launches_by_task[str(task.task_id)] = client.list_task_launches(task.task_id, limit=30)
+            except ScannerApiError:
+                launches_by_task[str(task.task_id)] = []
+
+    return {
+        "settings": settings,
+        "current_project": current_project,
+        "projects": projects,
+        "tasks": tasks,
+        "launches_by_task": launches_by_task,
+    }
+
+
+def ensure_api_settings(api_state: Dict[str, Any]) -> ScannerApiConnectionSettings:
+    settings = api_state.get("settings")
+    if not isinstance(settings, ScannerApiConnectionSettings):
+        raise ValueError("Сначала подключитесь к Scanner-VS через API.")
+    return settings
+
+
+def build_api_source_label(
+    settings: ScannerApiConnectionSettings,
+    current_project: ProjectInfo | None,
+    extra: str = "",
+) -> str:
+    project_label = ""
+    if current_project is not None:
+        project_label = current_project.name or f"project-{current_project.project_id}"
+    parts = [f"API {settings.base_url}"]
+    if project_label:
+        parts.append(f"project={project_label}")
+    if extra:
+        parts.append(extra)
+    return " | ".join(parts)
+
+
+def generate_full_report_from_api_state(api_state: Dict[str, Any]):
+    settings = ensure_api_settings(api_state)
+    client = create_api_client(settings)
+    current_project = client.get_current_project() or api_state.get("current_project")
+    snapshots = client.fetch_current_asset_snapshots()
+    if not snapshots:
+        raise ValueError("Scanner-VS не вернул ни одного актива для текущего проекта.")
+
+    source_label = build_api_source_label(settings, current_project, extra="current-state")
+    vuln_rows, pass_rows, audit_rows = current_snapshots_to_report_rows(snapshots, source_label)
+
+    if not (vuln_rows or audit_rows):
+        raise ValueError("Из API не удалось получить данные об уязвимостях или аудите.")
+
+    title = "Отчёт по текущему состоянию через API"
+    if current_project is not None and current_project.name:
+        title += f" - {current_project.name}"
+
+    vuln_summary = summarize_vulns(vuln_rows)
+    pass_summary = summarize_passwords(pass_rows)
+    audit_summary = summarize_audit(audit_rows)
+    html_body = build_html_report(vuln_summary, pass_summary, audit_summary, title=title)
+    stats = {
+        "assets": len(snapshots),
+        "vulns": len(vuln_rows),
+        "passwords": len(pass_rows),
+        "audit": len(audit_rows),
+    }
+    return html_body, stats
+
+
+def generate_diff_report_from_api_state(
+    api_state: Dict[str, Any],
+    task_id: int,
+    before_launch_id: int,
+    after_launch_id: int,
+):
+    settings = ensure_api_settings(api_state)
+    client = create_api_client(settings)
+    task = client.get_task(task_id)
+    before_snapshots = client.fetch_task_launch_snapshots(task_id, before_launch_id)
+    after_snapshots = client.fetch_task_launch_snapshots(task_id, after_launch_id)
+
+    before_source = build_api_source_label(
+        settings,
+        api_state.get("current_project"),
+        extra=f"task={task.name or task_id};launch={before_launch_id}",
+    )
+    after_source = build_api_source_label(
+        settings,
+        api_state.get("current_project"),
+        extra=f"task={task.name or task_id};launch={after_launch_id}",
+    )
+    before_rows, after_rows, audit_before_rows, audit_after_rows = diff_snapshots_to_report_rows(
+        before_snapshots,
+        after_snapshots,
+        before_source,
+        after_source,
+    )
+
+    if not before_rows and not after_rows:
+        raise ValueError("Для выбранной задачи и запусков API не вернул данных по уязвимостям.")
+
+    title = (
+        f"Дифф-отчёт по API: {task.name or f'task-{task_id}'} "
+        f"({before_launch_id} -> {after_launch_id})"
+    )
+    html_body = build_vuln_diff_report_html(
+        before_rows,
+        after_rows,
+        audit_before_rows,
+        audit_after_rows,
+        title=title,
+    )
+    stats = {
+        "before_assets": count_unique_assets(before_rows),
+        "after_assets": count_unique_assets(after_rows),
+        "before_vulns": len(before_rows),
+        "after_vulns": len(after_rows),
+        "audit_before": len(audit_before_rows),
+        "audit_after": len(audit_after_rows),
+    }
+    return html_body, stats
+
+
 def parse_multipart_form_data(handler: BaseHTTPRequestHandler):
     content_type = handler.headers.get("Content-Type", "")
     content_length = int(handler.headers.get("Content-Length", "0") or "0")
@@ -1302,26 +1491,211 @@ def render_web_page(title: str, body: str) -> str:
 </html>"""
 
 
-def render_web_home_page(error_message: str = "", success_message: str = "") -> str:
+def render_web_home_page(
+    error_message: str = "",
+    success_message: str = "",
+    api_state: Dict[str, Any] | None = None,
+) -> str:
+    api_state = api_state or make_empty_api_state()
+    settings = api_state.get("settings")
+    current_project = api_state.get("current_project")
+    projects: List[ProjectInfo] = api_state.get("projects") or []
+    tasks: List[TaskInfo] = api_state.get("tasks") or []
+    launches_by_task: Dict[str, List[TaskLaunchInfo]] = api_state.get("launches_by_task") or {}
+
     alert_html = f'<div class="alert">{html.escape(error_message)}</div>' if error_message else ""
     success_html = f'<div class="success">{html.escape(success_message)}</div>' if success_message else ""
+
+    def esc(value: object) -> str:
+        return html.escape(str(value))
+
+    def format_launch_label(launch: TaskLaunchInfo) -> str:
+        finished = launch.finished_at or launch.updated_at or launch.created_at or "без времени"
+        state = launch.state or "unknown"
+        return f"Launch {launch.launch_id} - {state} - {finished}"
+
+    launches_payload = {
+        task_id: [
+            {"id": launch.launch_id, "label": format_launch_label(launch)}
+            for launch in launch_list
+        ]
+        for task_id, launch_list in launches_by_task.items()
+    }
+    launches_json = json.dumps(launches_payload, ensure_ascii=False)
+
+    project_options = "".join(
+        f'<option value="{project.project_id}"'
+        f'{" selected" if current_project and project.project_id == current_project.project_id else ""}>'
+        f'{esc(project.name or f"project-{project.project_id}")}'
+        f"</option>"
+        for project in projects
+    )
+    task_options = "".join(
+        f'<option value="{task.task_id}">{esc(task.name or f"task-{task.task_id}")} '
+        f'[{esc(task.task_type or "UNKNOWN")}]</option>'
+        for task in tasks
+    )
+
+    api_connection_html = ""
+    if settings is None:
+        api_connection_html = f"""
+      <section class="form-card">
+        <span class="badge">API режим</span>
+        <h3 style="margin-top:14px;">Подключение к Scanner-VS</h3>
+        <form method="post" action="/api-connect" enctype="multipart/form-data">
+          <div class="grid">
+            <div>
+              <label for="base_url">URL / IP Scanner-VS</label>
+              <input id="base_url" name="base_url" type="text" placeholder="https://scanner.example.local" required>
+              <div class="hint">Если указать только IP или hostname, по умолчанию будет использован `https://.../api/v1`.</div>
+            </div>
+            <div>
+              <label for="auth_mode">Режим авторизации</label>
+              <select id="auth_mode" name="auth_mode" onchange="syncAuthMode()">
+                <option value="basic">Basic auth (логин/пароль)</option>
+                <option value="token">Bearer token</option>
+              </select>
+            </div>
+            <div data-auth-block="basic">
+              <label for="username">Логин</label>
+              <input id="username" name="username" type="text" placeholder="scanner-user">
+            </div>
+            <div data-auth-block="basic">
+              <label for="password">Пароль</label>
+              <input id="password" name="password" type="password" placeholder="••••••••">
+            </div>
+            <div data-auth-block="token" style="display:none;">
+              <label for="token">Токен</label>
+              <input id="token" name="token" type="password" placeholder="Bearer token">
+              <div class="hint">Токен хранится только в памяти локального процесса и не записывается на диск.</div>
+            </div>
+            <div>
+              <label for="timeout">Таймаут, сек</label>
+              <input id="timeout" name="timeout" type="number" min="5" value="30">
+            </div>
+          </div>
+          <div class="actions" style="align-items:center;">
+            <label class="note" style="border:none; background:transparent; padding:0;">
+              <input name="verify_tls" type="checkbox" value="1" checked style="margin-right:8px;">
+              Проверять TLS сертификат
+            </label>
+            <button class="button" type="submit">Подключиться к Scanner-VS</button>
+            <a class="button secondary" href="/shutdown">Завершить программу</a>
+          </div>
+          <div class="hint">Текущий MVP поддерживает консервативный auth-слой: `Basic` и `Bearer token`. Если у вашей инсталляции другая session-flow схема, её можно будет изолированно добавить позже.</div>
+        </form>
+      </section>
+"""
+    else:
+        current_project_name = ""
+        if isinstance(current_project, ProjectInfo):
+            current_project_name = current_project.name or f"project-{current_project.project_id}"
+        api_connection_html = f"""
+      <section class="form-card">
+        <span class="badge">API подключен</span>
+        <h3 style="margin-top:14px;">Scanner-VS dashboard</h3>
+        <div class="grid">
+          <div>
+            <label>Сервер</label>
+            <div class="note" style="display:flex; justify-content:flex-start;">{esc(settings.base_url)}</div>
+          </div>
+          <div>
+            <label>Авторизация</label>
+            <div class="note" style="display:flex; justify-content:flex-start;">{esc(settings.auth_mode)}</div>
+          </div>
+          <div>
+            <label>Текущий проект</label>
+            <div class="note" style="display:flex; justify-content:flex-start;">{esc(current_project_name or "не определён")}</div>
+          </div>
+        </div>
+        <div class="hint">Подключение хранится только в памяти локального web UI. Legacy file mode ниже остаётся доступен без отключения API.</div>
+        <div class="actions">
+          <form method="post" action="/api-refresh" enctype="multipart/form-data" style="margin:0;">
+            <button class="button secondary" type="submit">Обновить проекты и задачи</button>
+          </form>
+          <form method="post" action="/api-disconnect" enctype="multipart/form-data" style="margin:0;">
+            <button class="button secondary" type="submit">Отключиться</button>
+          </form>
+          <a class="button secondary" href="/shutdown">Завершить программу</a>
+        </div>
+      </section>
+
+      <section class="form-card">
+        <span class="badge">Проект</span>
+        <h3 style="margin-top:14px;">Выбор текущего проекта</h3>
+        <form method="post" action="/api-project" enctype="multipart/form-data">
+          <div class="grid">
+            <div>
+              <label for="project_id">Текущий проект Scanner-VS</label>
+              <select id="project_id" name="project_id" {"disabled" if not projects else ""}>
+                {project_options if project_options else '<option value="">Проекты не найдены</option>'}
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button class="button" type="submit" {"disabled" if not projects else ""}>Переключить проект</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="forms-grid">
+        <section class="form-card">
+          <span class="badge">Current report</span>
+          <h3 style="margin-top:14px;">Текущее состояние через API</h3>
+          <form method="post" action="/generate-api-current" enctype="multipart/form-data">
+            <div class="hint">Используются текущие asset/vulnerability/audit endpoints, а затем данные нормализуются в тот же pipeline HTML-отчёта, что и legacy file mode.</div>
+            <div class="actions">
+              <button class="button" type="submit">Сформировать current report</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="form-card diff">
+          <span class="badge">Diff scaffold</span>
+          <h3 style="margin-top:14px;">Сравнение запусков задачи</h3>
+          <form method="post" action="/generate-api-diff" enctype="multipart/form-data">
+            <div class="grid">
+              <div>
+                <label for="api_task_id">Задача</label>
+                <select id="api_task_id" name="task_id" onchange="syncTaskLaunches()" {"disabled" if not tasks else ""}>
+                  {task_options if task_options else '<option value="">Задачи не найдены</option>'}
+                </select>
+              </div>
+              <div>
+                <label for="before_launch_id">Launch A</label>
+                <select id="before_launch_id" name="before_launch_id"></select>
+              </div>
+              <div>
+                <label for="after_launch_id">Launch B</label>
+                <select id="after_launch_id" name="after_launch_id"></select>
+              </div>
+            </div>
+            <div class="hint">На первом шаге diff идёт по task launch vulnerability endpoints. Это уже task-based сравнение, а audit diff через API можно нарастить следующим шагом без ломки текущего builder-а.</div>
+            <div class="actions">
+              <button class="button" type="submit" {"disabled" if not tasks else ""}>Сгенерировать diff report</button>
+            </div>
+          </form>
+        </section>
+      </section>
+"""
+
     body = f"""
   <main class="shell">
     <section class="hero">
       <div class="hero-card">
         <span class="badge">Portable web-режим</span>
-        <h1>Генератор <span class="accent">HTML-отчетов</span> по данным сканера</h1>
+        <h1>Генератор <span class="accent">HTML-отчетов</span> Scanner-VS</h1>
         <p class="lead">
-          Эта локальная страница работает прямо из `scanner_report.py` или из собранного `.exe`.
-          Ничего устанавливать пользователю не нужно: открываем программу, загружаем `CSV` или `ZIP`,
-          нажимаем кнопку и получаем готовый HTML-отчет в браузере.
+          Один и тот же локальный интерфейс теперь поддерживает два источника данных:
+          прямое подключение к Scanner-VS по API и старый режим работы с `CSV`/`ZIP`.
+          Выбираем режим, строим текущий или diff-отчёт и открываем готовый HTML в браузере.
         </p>
       </div>
       <aside class="info-card">
         <h3>Как это работает</h3>
         <ul class="list">
-          <li>Поддерживаются файлы `CSV` и `ZIP` из выгрузок сканера.</li>
-          <li>Можно загружать несколько файлов сразу, как раньше через CLI.</li>
+          <li>API mode использует текущий проект и read-only вызовы Scanner-VS.</li>
+          <li>Files mode полностью сохраняет старую совместимость с `CSV` и `ZIP`.</li>
           <li>Готовые HTML сохраняются в папку `generated_reports` рядом со скриптом или `.exe`.</li>
           <li>Сервер работает только локально на `127.0.0.1`.</li>
         </ul>
@@ -1331,67 +1705,149 @@ def render_web_home_page(error_message: str = "", success_message: str = "") -> 
     {alert_html}
     {success_html}
 
-    <section class="forms-grid">
-      <section class="form-card">
-        <span class="badge">Общий отчет</span>
-        <h3 style="margin-top:14px;">Обычная генерация HTML</h3>
-        <form method="post" action="/generate" enctype="multipart/form-data">
-          <div class="grid">
-            <div>
-              <label for="inputs">Входные файлы</label>
-              <input id="inputs" name="inputs" type="file" accept=".csv,.zip" multiple required>
-              <div class="hint">Можно загрузить сразу несколько `CSV` и `ZIP`, как в терминальном режиме.</div>
-            </div>
-            <div>
-              <label for="report_name">Префикс имени отчета</label>
-              <input id="report_name" name="report_name" type="text" placeholder="report">
-              <div class="hint">Если оставить пустым, будет использовано имя `report`.</div>
-            </div>
-          </div>
-          <div class="actions">
-            <button class="button" type="submit">Сгенерировать HTML-отчет</button>
-            <span class="note">После генерации откроется страница просмотра отчета.</span>
-          </div>
-        </form>
-      </section>
+    <section class="form-card" style="margin-bottom:18px;">
+      <span class="badge">Источник данных</span>
+      <h3 style="margin-top:14px;">Выберите режим работы</h3>
+      <div class="actions">
+        <button class="button" type="button" id="mode-api-btn" onclick="switchSourceMode('api')">API (Scanner-VS server)</button>
+        <button class="button secondary" type="button" id="mode-files-btn" onclick="switchSourceMode('files')">Files (legacy CSV/ZIP mode)</button>
+      </div>
+    </section>
 
-      <section class="form-card diff">
-        <span class="badge">Diff отчет</span>
-        <h3 style="margin-top:14px;">Сравнение “до / после”</h3>
-        <form method="post" action="/generate-diff" enctype="multipart/form-data">
-          <div class="grid">
-            <div>
-              <label for="before_inputs">Уязвимости до</label>
-              <input id="before_inputs" name="before_inputs" type="file" accept=".csv,.zip" multiple required>
+    <section id="source-mode-api">
+      {api_connection_html}
+    </section>
+
+    <section id="source-mode-files" style="display:none;">
+      <section class="forms-grid">
+        <section class="form-card">
+          <span class="badge">Legacy files</span>
+          <h3 style="margin-top:14px;">Обычная генерация HTML</h3>
+          <form method="post" action="/generate" enctype="multipart/form-data">
+            <div class="grid">
+              <div>
+                <label for="inputs">Входные файлы</label>
+                <input id="inputs" name="inputs" type="file" accept=".csv,.zip" multiple required>
+                <div class="hint">Можно загрузить сразу несколько `CSV` и `ZIP`, как в терминальном режиме.</div>
+              </div>
+              <div>
+                <label for="report_name">Префикс имени отчета</label>
+                <input id="report_name" name="report_name" type="text" placeholder="report">
+                <div class="hint">Если оставить пустым, будет использовано имя `report`.</div>
+              </div>
             </div>
-            <div>
-              <label for="after_inputs">Уязвимости после</label>
-              <input id="after_inputs" name="after_inputs" type="file" accept=".csv,.zip" multiple required>
+            <div class="actions">
+              <button class="button" type="submit">Сгенерировать HTML-отчет</button>
+              <span class="note">После генерации откроется страница просмотра отчета.</span>
             </div>
-            <div>
-              <label for="audit_before_inputs">Аудит до</label>
-              <input id="audit_before_inputs" name="audit_before_inputs" type="file" accept=".csv,.zip" multiple>
+          </form>
+        </section>
+
+        <section class="form-card diff">
+          <span class="badge">Legacy diff</span>
+          <h3 style="margin-top:14px;">Сравнение “до / после”</h3>
+          <form method="post" action="/generate-diff" enctype="multipart/form-data">
+            <div class="grid">
+              <div>
+                <label for="before_inputs">Уязвимости до</label>
+                <input id="before_inputs" name="before_inputs" type="file" accept=".csv,.zip" multiple required>
+              </div>
+              <div>
+                <label for="after_inputs">Уязвимости после</label>
+                <input id="after_inputs" name="after_inputs" type="file" accept=".csv,.zip" multiple required>
+              </div>
+              <div>
+                <label for="audit_before_inputs">Аудит до</label>
+                <input id="audit_before_inputs" name="audit_before_inputs" type="file" accept=".csv,.zip" multiple>
+              </div>
+              <div>
+                <label for="audit_after_inputs">Аудит после</label>
+                <input id="audit_after_inputs" name="audit_after_inputs" type="file" accept=".csv,.zip" multiple>
+              </div>
+              <div>
+                <label for="diff_report_name">Префикс имени diff-отчета</label>
+                <input id="diff_report_name" name="report_name" type="text" placeholder="report_vuln_diff">
+              </div>
             </div>
-            <div>
-              <label for="audit_after_inputs">Аудит после</label>
-              <input id="audit_after_inputs" name="audit_after_inputs" type="file" accept=".csv,.zip" multiple>
+            <div class="hint">
+              Для diff нужны два набора уязвимостей: “до” и “после”. Аудит “до/после” можно прикладывать необязательно.
             </div>
-            <div>
-              <label for="diff_report_name">Префикс имени diff-отчета</label>
-              <input id="diff_report_name" name="report_name" type="text" placeholder="report_vuln_diff">
+            <div class="actions">
+              <button class="button" type="submit">Сгенерировать diff-отчет</button>
             </div>
-          </div>
-          <div class="hint">
-            Для diff нужны два набора уязвимостей: “до” и “после”. Аудит “до/после” можно прикладывать необязательно.
-          </div>
-          <div class="actions">
-            <button class="button" type="submit">Сгенерировать diff-отчет</button>
-            <a class="button secondary" href="/shutdown">Завершить программу</a>
-          </div>
-        </form>
+          </form>
+        </section>
       </section>
     </section>
   </main>
+  <script>
+    const launchesByTask = {launches_json};
+
+    function switchSourceMode(mode) {{
+      const apiSection = document.getElementById('source-mode-api');
+      const filesSection = document.getElementById('source-mode-files');
+      const apiBtn = document.getElementById('mode-api-btn');
+      const filesBtn = document.getElementById('mode-files-btn');
+      const showApi = mode === 'api';
+
+      if (apiSection) apiSection.style.display = showApi ? '' : 'none';
+      if (filesSection) filesSection.style.display = showApi ? 'none' : '';
+      if (apiBtn) apiBtn.className = showApi ? 'button' : 'button secondary';
+      if (filesBtn) filesBtn.className = showApi ? 'button secondary' : 'button';
+    }}
+
+    function syncAuthMode() {{
+      const select = document.getElementById('auth_mode');
+      if (!select) return;
+      const mode = select.value;
+      document.querySelectorAll('[data-auth-block="basic"]').forEach((node) => {{
+        node.style.display = mode === 'basic' ? '' : 'none';
+      }});
+      document.querySelectorAll('[data-auth-block="token"]').forEach((node) => {{
+        node.style.display = mode === 'token' ? '' : 'none';
+      }});
+    }}
+
+    function syncTaskLaunches() {{
+      const taskSelect = document.getElementById('api_task_id');
+      const beforeSelect = document.getElementById('before_launch_id');
+      const afterSelect = document.getElementById('after_launch_id');
+      if (!taskSelect || !beforeSelect || !afterSelect) return;
+
+      const launches = launchesByTask[String(taskSelect.value)] || [];
+      beforeSelect.innerHTML = '';
+      afterSelect.innerHTML = '';
+
+      if (!launches.length) {{
+        beforeSelect.innerHTML = '<option value="">Нет запусков</option>';
+        afterSelect.innerHTML = '<option value="">Нет запусков</option>';
+        return;
+      }}
+
+      launches.forEach((launch, index) => {{
+        const beforeOption = document.createElement('option');
+        beforeOption.value = launch.id;
+        beforeOption.textContent = launch.label;
+        beforeSelect.appendChild(beforeOption);
+
+        const afterOption = document.createElement('option');
+        afterOption.value = launch.id;
+        afterOption.textContent = launch.label;
+        afterSelect.appendChild(afterOption);
+
+        if (index === 0) {{
+          afterOption.selected = true;
+        }}
+        if (index === Math.min(1, launches.length - 1)) {{
+          beforeOption.selected = true;
+        }}
+      }});
+    }}
+
+    switchSourceMode('api');
+    syncAuthMode();
+    syncTaskLaunches();
+  </script>
 """
     return render_web_page("Scanner Report Web", body)
 
@@ -1455,6 +1911,7 @@ class ScannerReportWebServer(ThreadingHTTPServer):
         self.idle_timeout = idle_timeout
         self.last_activity = time.time()
         self.generated_reports_meta: Dict[str, Dict[str, object]] = {}
+        self.api_state: Dict[str, Any] = make_empty_api_state()
 
     def touch(self) -> None:
         self.last_activity = time.time()
@@ -1465,6 +1922,13 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         print(f"[WEB] {self.address_string()} - {format % args}")
+
+    def _render_home(self, error_message: str = "", success_message: str = "") -> str:
+        return render_web_home_page(
+            error_message=error_message,
+            success_message=success_message,
+            api_state=self.server.api_state,
+        )
 
     def _send_html(self, html_text: str, status: int = 200) -> None:
         payload = html_text.encode("utf-8")
@@ -1504,7 +1968,7 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/":
-            self._send_html(render_web_home_page())
+            self._send_html(self._render_home())
             return
 
         if path.startswith("/viewer/"):
@@ -1512,7 +1976,7 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
             try:
                 report_path = self._safe_report_path(report_name)
             except FileNotFoundError:
-                self._send_html(render_web_home_page(error_message="Отчет не найден или уже удален."), status=404)
+                self._send_html(self._render_home(error_message="Отчет не найден или уже удален."), status=404)
                 return
 
             metadata = self.server.generated_reports_meta.get(os.path.basename(report_path), {})
@@ -1524,7 +1988,7 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
             try:
                 report_path = self._safe_report_path(report_name)
             except FileNotFoundError:
-                self._send_html(render_web_home_page(error_message="Файл отчета не найден."), status=404)
+                self._send_html(self._render_home(error_message="Файл отчета не найден."), status=404)
                 return
 
             self._send_file(report_path)
@@ -1535,7 +1999,7 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
             try:
                 report_path = self._safe_report_path(report_name)
             except FileNotFoundError:
-                self._send_html(render_web_home_page(error_message="Файл отчета для скачивания не найден."), status=404)
+                self._send_html(self._render_home(error_message="Файл отчета для скачивания не найден."), status=404)
                 return
 
             self._send_file(report_path, download_name=os.path.basename(report_path))
@@ -1546,17 +2010,104 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 
-        self._send_html(render_web_home_page(error_message="Страница не найдена."), status=404)
+        self._send_html(self._render_home(error_message="Страница не найдена."), status=404)
 
     def do_POST(self):
         self.server.touch()
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/generate", "/generate-diff"):
-            self._send_html(render_web_home_page(error_message="Неподдерживаемый POST-запрос."), status=404)
+        supported_paths = {
+            "/generate",
+            "/generate-diff",
+            "/api-connect",
+            "/api-refresh",
+            "/api-disconnect",
+            "/api-project",
+            "/generate-api-current",
+            "/generate-api-diff",
+        }
+        if parsed.path not in supported_paths:
+            self._send_html(self._render_home(error_message="Неподдерживаемый POST-запрос."), status=404)
             return
 
         try:
             fields, files = parse_multipart_form_data(self)
+
+            if parsed.path == "/api-connect":
+                settings = build_api_settings_from_fields(fields)
+                self.server.api_state = api_state_from_settings(settings)
+                self._send_html(self._render_home(success_message="Подключение к Scanner-VS успешно установлено."))
+                return
+
+            if parsed.path == "/api-refresh":
+                settings = ensure_api_settings(self.server.api_state)
+                self.server.api_state = api_state_from_settings(settings)
+                self._send_html(self._render_home(success_message="Список проектов и задач обновлён."))
+                return
+
+            if parsed.path == "/api-disconnect":
+                self.server.api_state = make_empty_api_state()
+                self._send_html(self._render_home(success_message="API-сессия очищена."))
+                return
+
+            if parsed.path == "/api-project":
+                settings = ensure_api_settings(self.server.api_state)
+                project_id = _form_int(fields, "project_id", 0)
+                if not project_id:
+                    raise ValueError("Нужно выбрать проект Scanner-VS.")
+                client = create_api_client(settings)
+                client.set_current_project(project_id)
+                self.server.api_state = api_state_from_settings(settings)
+                self._send_html(self._render_home(success_message="Текущий проект переключён."))
+                return
+
+            if parsed.path == "/generate-api-current":
+                html_body, stats = generate_full_report_from_api_state(self.server.api_state)
+                report_prefix = "report_api_current"
+                metadata = {
+                    "title": "API current report готов",
+                    "stats_cards": [
+                        {"value": stats.get("assets", 0), "label": "активов"},
+                        {"value": stats.get("vulns", 0), "label": "уязвимостей"},
+                        {"value": stats.get("passwords", 0), "label": "паролей"},
+                        {"value": stats.get("audit", 0), "label": "проверок аудита"},
+                    ],
+                }
+                report_path = write_html_report(html_body, prefix=report_prefix)
+                report_name = os.path.basename(report_path)
+                self.server.generated_reports_meta[report_name] = metadata
+                self._redirect(f"/viewer/{urllib.parse.quote(report_name)}")
+                return
+
+            if parsed.path == "/generate-api-diff":
+                task_id = _form_int(fields, "task_id", 0)
+                before_launch_id = _form_int(fields, "before_launch_id", 0)
+                after_launch_id = _form_int(fields, "after_launch_id", 0)
+                if not task_id or not before_launch_id or not after_launch_id:
+                    raise ValueError("Для API diff нужны задача и два запуска.")
+                html_body, stats = generate_diff_report_from_api_state(
+                    self.server.api_state,
+                    task_id,
+                    before_launch_id,
+                    after_launch_id,
+                )
+                report_prefix = "report_api_diff"
+                metadata = {
+                    "title": "API diff report готов",
+                    "stats_cards": [
+                        {"value": stats.get("before_assets", 0), "label": "активов до"},
+                        {"value": stats.get("after_assets", 0), "label": "активов после"},
+                        {"value": stats.get("before_vulns", 0), "label": "уязвимостей до"},
+                        {"value": stats.get("after_vulns", 0), "label": "уязвимостей после"},
+                        {"value": stats.get("audit_before", 0), "label": "проверок аудита до"},
+                        {"value": stats.get("audit_after", 0), "label": "проверок аудита после"},
+                    ],
+                }
+                report_path = write_html_report(html_body, prefix=report_prefix)
+                report_name = os.path.basename(report_path)
+                self.server.generated_reports_meta[report_name] = metadata
+                self._redirect(f"/viewer/{urllib.parse.quote(report_name)}")
+                return
+
             with tempfile.TemporaryDirectory(prefix="scanner_report_web_") as temp_dir:
                 if parsed.path == "/generate":
                     saved_paths = save_uploaded_files(temp_dir, files, "inputs")
@@ -1615,8 +2166,10 @@ class ScannerReportWebHandler(BaseHTTPRequestHandler):
                 self.server.generated_reports_meta[report_name] = metadata
 
             self._redirect(f"/viewer/{urllib.parse.quote(report_name)}")
+        except (ValueError, ScannerApiError, ScannerApiAuthError, ScannerApiConnectionError) as exc:
+            self._send_html(self._render_home(error_message=str(exc)), status=400)
         except Exception as exc:
-            self._send_html(render_web_home_page(error_message=str(exc)), status=400)
+            self._send_html(self._render_home(error_message=f"Непредвиденная ошибка: {exc}"), status=500)
 
 
 def run_web_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True, idle_timeout: int = 1800) -> int:
